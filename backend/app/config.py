@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     postgres_test_db: str
     postgres_host: str = "localhost"
     postgres_port: int = 5432
+    prometheus_url: str = "http://127.0.0.1:9090"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
