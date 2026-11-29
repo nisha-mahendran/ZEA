@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     postgres_host: str = "localhost"
     postgres_port: int = 5432
     prometheus_url: str = "http://127.0.0.1:9090"
+    gemini_api_key: str = ""
+    llm_model: str = "gemini-3.8-flash"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
