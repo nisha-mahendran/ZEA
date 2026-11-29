@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     prometheus_url: str = "http://127.0.0.1:9090"
     gemini_api_key: str = ""
     llm_model: str = "gemini-3.8-flash"
+    shop_repo_path: str = r"C:\zea-shop"
+    shop_allowed_dirs: str = "src/checkout,src/payment"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
