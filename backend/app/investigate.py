@@ -15,6 +15,12 @@ from pydantic import (
 from app.code_tools import CodeScope, default_scope
 from app.config import settings
 from app.event_store import insert_event
+from app.investigation_cycle import (
+    cycle_bounds,
+    latest_reinvestigation,
+    remediation_summaries,
+    verification_summaries,
+)
 from app.llm import LLMError, complete_json
 from app.models.diagnosis import CodeCitation, Diagnosis, DiagnosisReply
 from app.models.event import EventCreate
@@ -73,6 +79,9 @@ def _system_prompt(scope: CodeScope) -> str:
         "be in a different service or in an earlier change. Check recent commits "
         "with git_log, look at suspicious ones with git_show, and read the code "
         "that changed.\n"
+        "A read_file step also shows file_history, the recent commits of that "
+        "file. Copy commit hashes exactly from tool results and never invent "
+        "one.\n"
         "You have at most " + str(MAX_STEPS) + " replies; steps_remaining tells "
         "you how many are left. On your last reply you must give a final answer.\n"
         "Each reply is ONE JSON object: either one tool call or your final answer. "
@@ -110,15 +119,40 @@ def _summarise(exc: ValidationError) -> str:
 
 
 def _load_events(conn: Connection, incident_id: str, kinds: tuple[str, ...]) -> list[dict]:
-    rows = conn.execute(
-        """
-        SELECT id, kind, payload
-        FROM events
-        WHERE incident_id = %s AND kind = ANY(%s)
-        ORDER BY id
-        """,
-        (incident_id, list(kinds)),
-    ).fetchall()
+    bounds = cycle_bounds(conn, incident_id)
+    if bounds is not None and "alert" in kinds:
+        cycle_id, alert_event_id = bounds
+        rows = conn.execute(
+            """
+            SELECT id, kind, payload
+            FROM events
+            WHERE incident_id = %s
+              AND ((kind = 'alert' AND id >= %s)
+                   OR (kind = 'observation' AND id > %s))
+            ORDER BY id
+            """,
+            (incident_id, alert_event_id, cycle_id),
+        ).fetchall()
+    elif bounds is not None:
+        rows = conn.execute(
+            """
+            SELECT id, kind, payload
+            FROM events
+            WHERE incident_id = %s AND kind = ANY(%s) AND id > %s
+            ORDER BY id
+            """,
+            (incident_id, list(kinds), bounds[0]),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT id, kind, payload
+            FROM events
+            WHERE incident_id = %s AND kind = ANY(%s)
+            ORDER BY id
+            """,
+            (incident_id, list(kinds)),
+        ).fetchall()
     return [
         {"event_id": row["id"], "kind": row["kind"], "payload": row["payload"]}
         for row in rows
@@ -216,17 +250,21 @@ def _step_record(step_number: int, step: ToolStep, outcome) -> dict:
 
 
 def _what_zea_actually_saw(conn: Connection, incident_id: str):
+    bounds = cycle_bounds(conn, incident_id)
+    cycle_filter = "AND id > %s" if bounds is not None else ""
+    params = (incident_id, bounds[0]) if bounds is not None else (incident_id,)
     rows = conn.execute(
-        """
+        f"""
         SELECT payload
         FROM events
         WHERE incident_id = %s
           AND kind = 'tool_call'
           AND payload->>'name' IN ('read_file', 'git_log', 'git_show')
           AND payload->>'error' IS NULL
+          {cycle_filter}
         ORDER BY id
         """,
-        (incident_id,),
+        params,
     ).fetchall()
 
     covered: dict[str, set[int]] = {}
@@ -290,12 +328,20 @@ def investigate(
         raise InvalidTransition(f"cannot investigate in phase {phase.value}")
 
     evidence = _load_events(conn, incident_id, ("alert", "observation"))
+    evidence.extend(verification_summaries(conn, incident_id))
+    evidence.extend(remediation_summaries(conn, incident_id))
     hypotheses = _load_events(conn, incident_id, ("hypothesis",))
+    reinvestigation = latest_reinvestigation(conn, incident_id)
+    if reinvestigation is not None:
+        hypotheses = [
+            item for item in hypotheses if item["event_id"] > reinvestigation["id"]
+        ]
     if not hypotheses:
         return _stop(conn, incident_id, "No hypotheses found for this incident", 0)
 
     system = _system_prompt(scope)
     steps: list[dict] = []
+    history_shown: set[str] = set()
 
     for step_number in range(1, MAX_STEPS + 1):
         prompt = _build_prompt(evidence, hypotheses, steps, MAX_STEPS - step_number + 1)
@@ -335,7 +381,20 @@ def investigate(
             if step_number == MAX_STEPS:
                 break  # no reply left to use the result
             outcome = run_tool(conn, incident_id, step.tool, step.arguments, scope=scope)
-            steps.append(_step_record(step_number, step, outcome))
+            record = _step_record(step_number, step, outcome)
+            if outcome.ok and step.tool == "read_file":
+                path = outcome.result["path"]
+                if path not in history_shown:
+                    history = run_tool(
+                        conn, incident_id, "git_log",
+                        {"relative": path, "max_count": 5}, scope=scope,
+                    )
+                    if history.ok:
+                        record["file_history"] = _clip(
+                            json.dumps(history.result), MAX_RESULT_CHARS
+                        )
+                        history_shown.add(path)
+            steps.append(record)
             continue
 
         answer = step.answer

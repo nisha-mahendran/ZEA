@@ -15,6 +15,7 @@ from app.models.diagnosis import CodeCitation, Diagnosis, DiagnosisReply
 from app.models.event import EventCreate
 from app.state_machine import InvalidTransition, get_current_phase, transition
 from app.states import Phase
+from app.tool_runner import TOOLS, Tool
 
 INCIDENT = "alert-test-investigate"
 MAIN = "src/checkout/main.go"
@@ -193,6 +194,26 @@ def all_tool_names(conn):
     return [row["name"] for row in rows]
 
 
+def hide_main_commit_history(monkeypatch):
+    git_log_tool = TOOLS["git_log"]
+
+    def git_log_without_main_history(scope, relative, max_count=10):
+        if relative == MAIN:
+            return {"path": relative, "commits": []}
+        return git_log_tool.function(scope, relative, max_count=max_count)
+
+    monkeypatch.setitem(
+        TOOLS,
+        "git_log",
+        Tool(
+            function=git_log_without_main_history,
+            required=git_log_tool.required,
+            optional=git_log_tool.optional,
+            phases=git_log_tool.phases,
+        ),
+    )
+
+
 # ------------------------------------------------------- diagnosis model
 
 
@@ -271,7 +292,7 @@ def test_diagnosis_with_checked_citations_is_saved(conn, scope, hyp_id, fake_llm
     assert len(model_calls) == 3
     assert event["provenance"]["model_call_event_id"] == model_calls[-1]["id"]
     assert all_tool_names(conn) == [
-        "investigate", "git_log", "investigate", "read_file", "investigate",
+        "investigate", "git_log", "investigate", "read_file", "git_log", "investigate",
     ]
 
 
@@ -317,6 +338,65 @@ def test_model_can_say_there_is_not_enough_evidence(conn, scope, hyp_id, fake_ll
     assert get_current_phase(conn, INCIDENT) == Phase.INVESTIGATE
 
 
+def test_reinvestigation_uses_fresh_hypotheses_and_sanitized_verification(
+    conn, scope, hyp_id, fake_llm
+):
+    insert_event(
+        conn,
+        INCIDENT,
+        EventCreate(
+            actor="zea",
+            kind="message",
+            epistemic_status="observed",
+            payload={"type": "reinvestigation_started", "round": 1},
+        ),
+    )
+    insert_event(
+        conn,
+        INCIDENT,
+        EventCreate(
+            actor="zea",
+            kind="hypothesis",
+            epistemic_status="inferred",
+            payload={
+                "statement": "A payment client mishandles stream timeouts",
+                "suspected_service": "payment",
+                "would_support": ["The payment client retries the stream"],
+                "would_disprove": ["No payment client uses the stream"],
+            },
+        ),
+    )
+    insert_event(
+        conn,
+        INCIDENT,
+        EventCreate(
+            actor="zea",
+            kind="verification",
+            epistemic_status="rejected",
+            payload={
+                "type": "report",
+                "verdict": "failed",
+                "checks": [
+                    {
+                        "name": "patched_scenario",
+                        "result": "fail",
+                        "detail": "raw verifier detail must not be forwarded",
+                    }
+                ],
+            },
+        ),
+    )
+    fake_llm.side_effect = [final(None, "Need more evidence")]
+
+    investigate(conn, INCIDENT, scope=scope)
+
+    prompt = fake_llm.call_args.args[1]
+    assert f'"event_id": {hyp_id}' not in prompt
+    assert "A payment client mishandles stream timeouts" in prompt
+    assert "verification_summary" in prompt
+    assert "raw verifier detail must not be forwarded" not in prompt
+
+
 def test_citing_lines_that_were_not_read_is_rejected(conn, scope, hyp_id, fake_llm):
     commit = head(scope)
     fake_llm.side_effect = [
@@ -357,8 +437,11 @@ def test_citing_a_file_that_was_never_read_is_rejected(conn, scope, hyp_id, fake
     assert messages(conn, "diagnosis") == []
 
 
-def test_citing_a_commit_that_was_never_shown_is_rejected(conn, scope, hyp_id, fake_llm):
-    # The hash is real, but ZEA never saw it through git_log or git_show.
+def test_citing_a_commit_missing_from_file_history_is_rejected(
+    conn, scope, hyp_id, fake_llm, monkeypatch
+):
+    # read_file fetches history automatically; simulate a history result that omits this commit.
+    hide_main_commit_history(monkeypatch)
     commit = head(scope)
     fake_llm.side_effect = [
         tool("read_file", relative=MAIN, start_line=1, end_line=5),
@@ -372,6 +455,9 @@ def test_citing_a_commit_that_was_never_shown_is_rejected(conn, scope, hyp_id, f
     assert len(problems) == 1
     assert "did not appear in git_log or git_show" in problems[0]
     assert messages(conn, "diagnosis") == []
+    history = calls_named(conn, "git_log")
+    assert len(history) == 1
+    assert history[0]["payload"]["result"] == {"path": MAIN, "commits": []}
 
 
 def test_unknown_hypothesis_id_is_rejected(conn, scope, hyp_id, fake_llm):
@@ -407,8 +493,11 @@ def test_a_failed_read_does_not_count_as_reading(conn, scope, hyp_id, fake_llm):
     assert "was not fully read" in problems[0]
 
 
-def test_a_commit_seen_for_a_different_file_does_not_count(conn, scope, hyp_id, fake_llm):
-    # notes.txt changed in the same commit, but ZEA only looked at its history.
+def test_a_commit_seen_for_a_different_file_does_not_count(
+    conn, scope, hyp_id, fake_llm, monkeypatch
+):
+    # The commit appears in notes.txt history, but not in the automatic main.go history.
+    hide_main_commit_history(monkeypatch)
     commit = head(scope)
     fake_llm.side_effect = [
         tool("git_log", relative=NOTES),
@@ -422,6 +511,13 @@ def test_a_commit_seen_for_a_different_file_does_not_count(conn, scope, hyp_id, 
     problems = messages(conn, "diagnosis_rejected")[0]["payload"]["problems"]
     assert len(problems) == 1
     assert "did not appear in git_log or git_show" in problems[0]
+    histories = calls_named(conn, "git_log")
+    assert len(histories) == 2
+    assert histories[0]["payload"]["result"]["path"] == NOTES
+    assert commit in {
+        entry["commit"] for entry in histories[0]["payload"]["result"]["commits"]
+    }
+    assert histories[1]["payload"]["result"] == {"path": MAIN, "commits": []}
 
 
 def test_model_cannot_add_fields_such_as_a_status(conn, scope, hyp_id, fake_llm):

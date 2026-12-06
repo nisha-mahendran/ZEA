@@ -125,6 +125,19 @@ def test_list_files_at_root_shows_only_allowed_folders(scope):
     assert result["truncated"] is False
 
 
+def test_list_files_at_allowed_folder_parent_shows_only_allowed_children(scope):
+    result = list_files(scope, "src")
+
+    assert result == {
+        "path": "src",
+        "entries": [
+            {"path": "src/checkout", "type": "dir"},
+            {"path": "src/payment", "type": "dir"},
+        ],
+        "truncated": False,
+    }
+
+
 def test_list_files_hides_secrets(scope):
     names = [e["path"] for e in list_files(scope, "src/checkout")["entries"]]
     assert "src/checkout/main.go" in names

@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from app.code_tools import MAX_FILE_BYTES, CodeScope, ToolError, default_scope
 from app.config import settings
 from app.event_store import insert_event
+from app.investigation_cycle import cycle_bounds
 from app.llm import LLMError, complete_json
 from app.models.event import EventCreate
 from app.models.patch import PatchReply
@@ -131,6 +132,21 @@ def _stop(conn: Connection, incident_id: str, reason: str, used: int) -> Remedia
 
 
 def _latest_diagnosis(conn: Connection, incident_id: str) -> dict | None:
+    bounds = cycle_bounds(conn, incident_id)
+    if bounds is not None:
+        return conn.execute(
+            """
+            SELECT id, payload
+            FROM events
+            WHERE incident_id = %s
+              AND kind = 'message'
+              AND payload->>'type' = 'diagnosis'
+              AND id > %s
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (incident_id, bounds[0]),
+        ).fetchone()
     return conn.execute(
         """
         SELECT id, payload

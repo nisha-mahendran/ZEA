@@ -128,6 +128,9 @@ Verification gate (the centrepiece):
 3. Checks on the patched build: original failure gone; sustained load OK; **survives process restart**; regression suite passes; data integrity preserved; other services not regressed; latency/error/memory vs baseline.
 4. **"Resolved" = all automated checks pass + human sign-off.** A patch that looks right is never called a fix.
 5. If verification fails: stop, report which check failed, propose an alternative. Never auto-retry into production.
+   After a failed or unsupported patch, ZEA may start up to five fresh investigation
+   rounds using structured verification outcomes. If no verified fix is found,
+   transition to `ESCALATED` with the investigation history for a human.
 
 **Approval gate UI**: engineer sees the diff plus the verification report (before/after, red-then-green evidence). Approval means "OK to merge via the normal GitHub flow"; ZEA does not itself deploy to production.
 

@@ -212,6 +212,55 @@ def test_incident_data_goes_in_the_prompt_not_the_instructions(fake_llm):
     assert "untrusted" in system.lower()
 
 
+def test_verification_feedback_is_allowlisted_before_hypothesis_generation(fake_llm):
+    with get_connection() as conn:
+        make_incident(conn)
+        insert_event(
+            conn,
+            INCIDENT,
+            EventCreate(
+                actor="zea",
+                kind="verification",
+                epistemic_status="rejected",
+                payload={
+                    "type": "report",
+                    "verdict": "failed",
+                    "checks": [
+                        {
+                            "name": "patched_scenario",
+                            "result": "fail",
+                            "detail": "raw verifier detail must not be forwarded",
+                            "evidence": {"excerpt": "raw log must not be forwarded"},
+                        }
+                    ],
+                },
+            ),
+        )
+        insert_event(
+            conn,
+            INCIDENT,
+            EventCreate(
+                actor="zea",
+                kind="message",
+                epistemic_status="inferred",
+                payload={
+                    "type": "patch_not_possible",
+                    "reason": "raw model text must not be forwarded",
+                },
+            ),
+        )
+
+        generate_hypotheses(conn, INCIDENT)
+
+    prompt = fake_llm.call_args.args[1]
+    assert "verification_summary" in prompt
+    assert "patched_scenario" in prompt
+    assert "raw verifier detail must not be forwarded" not in prompt
+    assert "raw log must not be forwarded" not in prompt
+    assert "remediation_summary" in prompt
+    assert "raw model text must not be forwarded" not in prompt
+
+
 def test_retry_after_a_failure_works(fake_llm):
     with get_connection() as conn:
         make_incident(conn)

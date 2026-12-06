@@ -89,6 +89,34 @@ def list_files(scope: CodeScope, relative: str = "") -> dict:
         ]
         return {"path": "", "entries": entries, "truncated": False}
 
+    requested = (
+        relative.replace("\\", "/").strip("/") if isinstance(relative, str) else ""
+    )
+    requested_parts = requested.split("/")
+    allowed_dirs = tuple(
+        folder.replace("\\", "/").strip("/") for folder in scope.allowed_dirs
+    )
+    if (
+        requested
+        and requested not in allowed_dirs
+        and all(part not in ("", ".", "..") for part in requested_parts)
+    ):
+        children = set()
+        for folder in allowed_dirs:
+            parts = folder.split("/")
+            if folder.startswith(requested + "/"):
+                child = "/".join(parts[: len(requested_parts) + 1])
+                if (root_real / child).is_dir():
+                    children.add(child)
+        if children:
+            return {
+                "path": requested,
+                "entries": [
+                    {"path": child, "type": "dir"} for child in sorted(children)
+                ],
+                "truncated": False,
+            }
+
     full = _safe(scope, relative)
     if not full.is_dir():
         raise ToolError("Not a folder")

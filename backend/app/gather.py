@@ -1,9 +1,11 @@
 import math
+import re
 from datetime import datetime, timezone
 
 from psycopg import Connection
 
 from app.event_store import insert_event
+from app.jaeger import JaegerError, error_summary
 from app.models.event import EventCreate
 from app.prometheus import PrometheusError, query
 from app.state_machine import get_current_phase, transition
@@ -24,6 +26,9 @@ QUERIES = {
     ),
 }
 
+MAX_TRACE_SERVICES = 3
+SERVICE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
 
 def _clean(results: list[dict]) -> list[dict]:
     rows = []
@@ -39,13 +44,56 @@ def _clean(results: list[dict]) -> list[dict]:
     return sorted(rows, key=lambda row: row["service"])
 
 
+def _find_service_names(value, found: list[str]) -> None:
+    """Collect every "service_name" value, however deeply it is nested."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "service_name" and isinstance(item, str):
+                if SERVICE_NAME.fullmatch(item) and item not in found:
+                    found.append(item)
+            else:
+                _find_service_names(item, found)
+    elif isinstance(value, list):
+        for item in value:
+            _find_service_names(item, found)
+
+
+def _alerting_services(conn: Connection, incident_id: str) -> list[str]:
+    rows = conn.execute(
+        "SELECT payload FROM events WHERE incident_id = %s AND kind = 'alert' "
+        "ORDER BY ts DESC, id DESC",
+        (incident_id,),
+    ).fetchall()
+    found: list[str] = []
+    for row in rows:
+        _find_service_names(row["payload"], found)
+    return found[:MAX_TRACE_SERVICES]
+
+
+def _observe(conn: Connection, incident_id: str, payload: dict, source: str, queried_at: str):
+    return insert_event(
+        conn,
+        incident_id,
+        EventCreate(
+            actor="zea",
+            kind="observation",
+            epistemic_status="observed",
+            payload=payload,
+            provenance={"source": source, "queried_at": queried_at},
+        ),
+    )
+
+
 def gather_context(conn: Connection, incident_id: str) -> list[dict]:
     if get_current_phase(conn, incident_id) == Phase.DETECT:
         transition(
             conn, incident_id, Phase.GROUP,
             reason="grouping not built yet: one alert is one incident",
         )
-    transition(conn, incident_id, Phase.GATHER, reason="collecting metrics from Prometheus")
+    transition(
+        conn, incident_id, Phase.GATHER,
+        reason="collecting metrics and error traces",
+    )
 
     events = []
     for name, promql in QUERIES.items():
@@ -54,22 +102,19 @@ def gather_context(conn: Connection, incident_id: str) -> list[dict]:
             payload = {"name": name, "promql": promql, "results": _clean(query(promql))}
         except PrometheusError as exc:
             payload = {"name": name, "promql": promql, "results": [], "error": str(exc)}
-        events.append(
-            insert_event(
-                conn,
-                incident_id,
-                EventCreate(
-                    actor="zea",
-                    kind="observation",
-                    epistemic_status="observed",
-                    payload=payload,
-                    provenance={"source": "prometheus", "queried_at": queried_at},
-                ),
-            )
-        )
+        events.append(_observe(conn, incident_id, payload, "prometheus", queried_at))
+
+    for service in _alerting_services(conn, incident_id):
+        queried_at = datetime.now(timezone.utc).isoformat()
+        payload = {"name": "error_traces", "service": service}
+        try:
+            payload.update(error_summary(service))
+        except JaegerError as exc:
+            payload.update({"traces_read": 0, "errors": [], "error": str(exc)})
+        events.append(_observe(conn, incident_id, payload, "jaeger", queried_at))
 
     transition(
         conn, incident_id, Phase.HYPOTHESIZE,
         reason=f"collected {len(events)} observations",
     )
-    return events
+    return events 
